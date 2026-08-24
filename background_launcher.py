@@ -21,11 +21,14 @@ import uuid
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
+TESTNET_SAFETY_EXIT_CODE = 78
 DATA_DIR = PROJECT_ROOT / "data"
 LOG_DIR = PROJECT_ROOT / "logs"
 STATUS_FILE = DATA_DIR / "background_status.json"
 STOP_REQUEST_FILE = DATA_DIR / "background_stop.json"
 WORKER_STOP_FILE = DATA_DIR / "background_worker.stop"
+SAFETY_HALT_FILE = DATA_DIR / "testnet_safety_halt.json"
+UPDATE_GATE_FILE = DATA_DIR / "auto_update_gate.json"
 LOG_FILE = LOG_DIR / "background.log"
 DASHBOARD_HOST = "127.0.0.1"
 DASHBOARD_PORT = 8502
@@ -255,6 +258,8 @@ class ManagedChild:
     failures: int = 0
     restarts: int = 0
     last_exit_code: int | None = None
+    halted: bool = False
+    halt_reason: str = ""
     output_thread: Thread | None = field(default=None, repr=False)
 
     def as_status(self) -> dict[str, Any]:
@@ -264,6 +269,8 @@ class ManagedChild:
             "running": running,
             "restarts": self.restarts,
             "last_exit_code": self.last_exit_code,
+            "halted": self.halted,
+            "halt_reason": self.halt_reason,
         }
 
 
@@ -353,6 +360,30 @@ def _maintain(
         uptime = now - child.started_monotonic
         child.last_exit_code = int(exit_code)
         child.process = None
+        if child.name == "worker" and exit_code == TESTNET_SAFETY_EXIT_CODE:
+            child.halted = True
+            child.halt_reason = "SAFETY"
+            try:
+                # trading_bot persists the precise cause first. Preserve it so
+                # the operator knows what must be reconciled manually.
+                if not SAFETY_HALT_FILE.is_file():
+                    _atomic_json(
+                        SAFETY_HALT_FILE,
+                        {
+                            "created_at": _utc_now(),
+                            "exit_code": int(exit_code),
+                            "reason": "Demo execution safety guard",
+                        },
+                    )
+            except OSError:
+                logger.exception(
+                    "Could not persist Demo safety halt; in-memory restart remains disabled"
+                )
+            logger.critical(
+                "worker stopped by Demo safety guard (exit %s); automatic restart disabled",
+                exit_code,
+            )
+            return
         if uptime >= 300:
             child.failures = 0
         child.failures += 1
@@ -360,7 +391,7 @@ def _maintain(
         delay = min(300.0, 5.0 * (2 ** min(child.failures - 1, 6)))
         child.next_start_monotonic = now + delay
         logger.error("%s exited with code %s; restart in %.0f sec", child.name, exit_code, delay)
-    if child.process is None and now >= child.next_start_monotonic:
+    if child.process is None and not child.halted and now >= child.next_start_monotonic:
         try:
             _launch(child, logger, job)
         except Exception:
@@ -368,6 +399,51 @@ def _maintain(
             delay = min(300.0, 5.0 * (2 ** min(child.failures - 1, 6)))
             child.next_start_monotonic = now + delay
             logger.exception("%s launch failed; retry in %.0f sec", child.name, delay)
+
+
+def _active_worker_gate_reason() -> str:
+    if SAFETY_HALT_FILE.is_file():
+        return "SAFETY"
+    if UPDATE_GATE_FILE.is_file():
+        return "UPDATE_GATE"
+    return ""
+
+
+def _synchronize_worker_gate(
+    child: ManagedChild,
+    logger: logging.Logger,
+    run_id: str,
+    heartbeat: Callable[[], None] | None = None,
+) -> None:
+    """Apply persistent gates to an already-running supervisor immediately."""
+
+    gate_reason = _active_worker_gate_reason()
+    if gate_reason:
+        if child.halt_reason != "SAFETY":
+            child.halted = True
+            child.halt_reason = gate_reason
+        process = child.process
+        if process is not None and process.poll() is None:
+            logger.critical(
+                "Persistent %s gate appeared; stopping worker before more cycles",
+                gate_reason,
+            )
+            WORKER_STOP_FILE.write_text(run_id, encoding="utf-8")
+            _terminate(child, logger, timeout=90, heartbeat=heartbeat)
+            exit_code = process.poll()
+            child.last_exit_code = int(exit_code) if exit_code is not None else 0
+            child.process = None
+            WORKER_STOP_FILE.unlink(missing_ok=True)
+        return
+
+    # An update/integrity gate can be cleared automatically after the checkout
+    # is revalidated. A true Demo safety halt always requires stopped-supervisor
+    # acknowledgement and is never auto-cleared in memory.
+    if child.halted and child.halt_reason == "UPDATE_GATE":
+        child.halted = False
+        child.halt_reason = ""
+        child.next_start_monotonic = 0.0
+        logger.info("Update gate cleared; worker may start again")
 
 
 def _targeted_stop_requested(run_id: str) -> bool:
@@ -458,11 +534,19 @@ def run_supervisor() -> int:
         child_environment["__PYVENV_LAUNCHER__"] = str(
             PROJECT_ROOT / ".venv" / "Scripts" / "python.exe"
         )
+    initial_halt_reason = _active_worker_gate_reason()
+    worker_halted = bool(initial_halt_reason)
+    if worker_halted:
+        logger.critical(
+            "Persistent safety/update gate is active; worker will not start"
+        )
     children = [
         ManagedChild(
             "worker",
             [python, str(PROJECT_ROOT / "trading_bot.py"), "--loop"],
             child_environment,
+            halted=worker_halted,
+            halt_reason=initial_halt_reason,
         ),
         ManagedChild(
             "dashboard",
@@ -506,6 +590,12 @@ def run_supervisor() -> int:
                 shutdown_event.set()
                 break
             now = time.monotonic()
+            _synchronize_worker_gate(
+                children[0],
+                logger,
+                run_id,
+                heartbeat=lambda: _write_status(run_id, started_at, children),
+            )
             for child in children:
                 _maintain(child, logger, now, job)
             if now >= next_status_write:

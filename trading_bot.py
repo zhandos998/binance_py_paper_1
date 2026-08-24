@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
@@ -16,16 +18,128 @@ from typing import Callable, Iterable
 
 import pandas as pd
 
-from futures_client import FuturesClient
+from futures_client import FuturesAPIError, FuturesClient
 from paper_broker import BrokerEvent, PaperBroker
 from strategies import Strategy, default_strategies
 from testnet_executor import TestnetExecutor
-from trading_config import TESTNET_FUTURES_URL, TradingConfig
+from trading_config import PROJECT_ROOT, TESTNET_FUTURES_URL, TradingConfig
 from trading_database import TradingDatabase
 from universe import UniverseMember, select_usdt_perpetuals, selected_symbols
 
 
 LOGGER = logging.getLogger("trading_bot")
+TESTNET_TRANSIENT_EXIT_CODE = 75
+TESTNET_SAFETY_EXIT_CODE = 78
+SAFETY_HALT_FILE = PROJECT_ROOT / "data" / "testnet_safety_halt.json"
+UPDATE_GATE_FILE = PROJECT_ROOT / "data" / "auto_update_gate.json"
+
+
+class TestnetSafetyHalt(RuntimeError):
+    """Stop the Demo worker after any execution-state uncertainty."""
+
+
+class TestnetTransientError(RuntimeError):
+    """Restart the worker later after a read-only transient API failure."""
+
+
+class WorkerAlreadyRunning(RuntimeError):
+    """A second worker was rejected before engine initialization."""
+
+
+class WorkerLease:
+    """Own and heartbeat the SQLite single-writer lease immediately."""
+
+    def __init__(
+        self,
+        database: TradingDatabase,
+        worker_id: str,
+        stale_seconds: int,
+        *,
+        heartbeat_interval: float | None = None,
+    ) -> None:
+        self.database = database
+        self.worker_id = worker_id
+        self.stale_seconds = stale_seconds
+        self.heartbeat_interval = heartbeat_interval or max(
+            10.0, min(stale_seconds / 6, 60.0)
+        )
+        self.lost = Event()
+        self._stop = Event()
+        self._thread: Thread | None = None
+        self._acquired = False
+
+    def acquire(self) -> bool:
+        if not self.database.acquire_worker_lock(
+            self.worker_id, self.stale_seconds
+        ):
+            return False
+        self._acquired = True
+        self._thread = Thread(
+            target=self._keep_alive,
+            name="trading-heartbeat",
+            daemon=True,
+        )
+        self._thread.start()
+        return True
+
+    def _keep_alive(self) -> None:
+        while not self._stop.wait(self.heartbeat_interval):
+            try:
+                if not self.database.heartbeat(self.worker_id):
+                    self.lost.set()
+                    return
+            except Exception:
+                LOGGER.exception("Не удалось обновить heartbeat worker")
+                self.lost.set()
+                return
+
+    def release(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+            self._thread = None
+        if self._acquired:
+            self.database.release_worker_lock(self.worker_id)
+            self._acquired = False
+
+
+def _is_retryable_api_error(exc: BaseException) -> bool:
+    current: BaseException | None = exc
+    visited: set[int] = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        if isinstance(current, FuturesAPIError):
+            return current.retryable
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _persist_safety_halt(reason: str) -> bool:
+    try:
+        SAFETY_HALT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temporary = SAFETY_HALT_FILE.with_name(
+            f"{SAFETY_HALT_FILE.name}.{os.getpid()}.tmp"
+        )
+        temporary.write_text(
+            json.dumps(
+                {
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "exit_code": TESTNET_SAFETY_EXIT_CODE,
+                    "reason": reason[:1_000],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        os.replace(temporary, SAFETY_HALT_FILE)
+        return True
+    except OSError:
+        LOGGER.critical(
+            "Не удалось записать постоянную safety-блокировку; процесс всё равно остановлен",
+            exc_info=True,
+        )
+        return False
 
 
 class TradingEngine:
@@ -85,6 +199,10 @@ class TradingEngine:
         symbols: list[str] = []
         stopping = False
         try:
+            # Reconcile exchange state before this cycle can change the paper ledger
+            # or submit another Demo order.
+            if self.testnet_executor is not None:
+                self.testnet_executor.account_snapshot()
             # Creates a pre-trade UTC-day baseline for daily risk limits.
             for strategy in self.strategies:
                 self.database.snapshot_equity(strategy.strategy_id)
@@ -156,6 +274,8 @@ class TradingEngine:
                                 allow_open=is_selected,
                             )
                             actions_count += self._handle_events(new_events)
+                        except (TestnetSafetyHalt, TestnetTransientError):
+                            raise
                         except Exception as exc:
                             message = f"{symbol}/{strategy.strategy_id}: {exc}"
                             errors.append(message)
@@ -169,8 +289,21 @@ class TradingEngine:
                                 strategy_id=strategy.strategy_id,
                                 symbol=symbol,
                             )
+                            if (
+                                self.testnet_executor is not None
+                                and strategy.strategy_id == self.config.execution_strategy
+                            ):
+                                if _is_retryable_api_error(exc):
+                                    raise TestnetTransientError(
+                                        "Временная read-only ошибка Binance; цикл будет повторён позже."
+                                    ) from exc
+                                raise TestnetSafetyHalt(
+                                    "Ошибка выбранной Demo-стратегии; новые ордера остановлены."
+                                ) from exc
                     if stopping:
                         break
+                except (TestnetSafetyHalt, TestnetTransientError):
+                    raise
                 except Exception as exc:
                     message = f"{symbol}: {exc}"
                     errors.append(message)
@@ -204,6 +337,17 @@ class TradingEngine:
                 "actions": actions_count,
                 "errors": errors,
             }
+        except TestnetTransientError as exc:
+            self.database.finish_run(
+                run_id,
+                status="FAILED",
+                symbols_count=len(symbols),
+                signals_count=signals_count,
+                actions_count=actions_count,
+                error=str(exc)[:2_000],
+            )
+            self.database.event("WARNING", "DEMO_API_TRANSIENT", str(exc))
+            raise
         except Exception as exc:
             self.database.finish_run(
                 run_id,
@@ -342,26 +486,41 @@ class TradingEngine:
                     symbol=event.symbol,
                     details={"kind": event.kind, "trade_id": event.trade_id},
                 )
-                raise
+                raise TestnetSafetyHalt(
+                    f"Demo-исполнение {event.kind} для {event.symbol} стало неопределённым; "
+                    "новые ордера остановлены."
+                ) from exc
         return len(events)
 
 
-def run_forever(engine: TradingEngine) -> None:
-    worker_id = os.getenv("TRADING_WORKER_ID") or (
-        f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-    )
-    stale_seconds = max(engine.config.cycle_seconds * 3, 180)
-    if not engine.database.acquire_worker_lock(worker_id, stale_seconds):
-        raise RuntimeError("Уже запущен другой trading worker. Второй экземпляр остановлен.")
+def run_forever(
+    engine: TradingEngine,
+    *,
+    worker_lease: WorkerLease | None = None,
+) -> None:
+    owns_lease = worker_lease is None
+    if worker_lease is None:
+        worker_id = os.getenv("TRADING_WORKER_ID") or (
+            f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        )
+        worker_lease = WorkerLease(
+            engine.database,
+            worker_id,
+            max(engine.config.cycle_seconds * 3, 180),
+        )
+        if not worker_lease.acquire():
+            raise WorkerAlreadyRunning(
+                "Уже запущен другой trading worker. Второй экземпляр остановлен."
+            )
+    worker_id = worker_lease.worker_id
 
     stop_event = Event()
-    heartbeat_stop = Event()
-    lock_lost = Event()
     raw_stop_file = os.getenv("TRADING_STOP_FILE", "").strip()
     stop_file = Path(raw_stop_file) if raw_stop_file else None
 
     def should_stop_cycle() -> bool:
-        if stop_event.is_set():
+        if stop_event.is_set() or worker_lease.lost.is_set():
+            stop_event.set()
             return True
         if stop_file is not None and stop_file.is_file():
             stop_event.set()
@@ -378,33 +537,34 @@ def run_forever(engine: TradingEngine) -> None:
     if hasattr(signal, "SIGBREAK"):
         signal.signal(signal.SIGBREAK, request_stop)
 
-    def keep_lock_alive() -> None:
-        interval = max(10.0, min(engine.config.cycle_seconds / 2, 60.0))
-        while not heartbeat_stop.wait(interval):
-            try:
-                if not engine.database.heartbeat(worker_id):
-                    lock_lost.set()
-                    stop_event.set()
-                    return
-            except Exception:
-                LOGGER.exception("Не удалось обновить heartbeat worker")
-
-    heartbeat_thread = Thread(target=keep_lock_alive, name="trading-heartbeat", daemon=True)
-    heartbeat_thread.start()
-
     LOGGER.info("Worker %s запущен в режиме %s", worker_id, engine.config.mode)
     try:
         while not stop_event.is_set():
             if stop_file is not None and stop_file.is_file():
                 stop_event.set()
                 break
-            if lock_lost.is_set():
+            if worker_lease.lost.is_set():
                 raise RuntimeError("Worker потерял эксклюзивную блокировку и остановлен.")
             started = time.monotonic()
             try:
                 result = engine.run_cycle(stop_requested=should_stop_cycle)
                 LOGGER.info("Цикл завершён: %s", result)
-            except Exception:
+            except TestnetTransientError:
+                LOGGER.warning("Временная ошибка Demo API; worker будет перезапущен позже")
+                raise
+            except TestnetSafetyHalt:
+                LOGGER.critical("Demo worker остановлен защитой исполнения", exc_info=True)
+                raise
+            except Exception as exc:
+                if engine.testnet_executor is not None:
+                    if _is_retryable_api_error(exc):
+                        raise TestnetTransientError(
+                            "Временная read-only ошибка Demo API; безопасный повтор будет позже."
+                        ) from exc
+                    raise TestnetSafetyHalt(
+                        "Торговый цикл Demo завершился необработанной ошибкой; "
+                        "автоматический повтор заблокирован."
+                    ) from exc
                 LOGGER.exception("Торговый цикл завершился ошибкой")
             elapsed = time.monotonic() - started
             remaining = max(engine.config.cycle_seconds - elapsed, 1.0)
@@ -413,15 +573,23 @@ def run_forever(engine: TradingEngine) -> None:
                 if stop_file is not None and stop_file.is_file():
                     stop_event.set()
                     break
+                if worker_lease.lost.is_set():
+                    stop_event.set()
+                    break
                 stop_event.wait(min(1.0, max(deadline - time.monotonic(), 0.0)))
+        if worker_lease.lost.is_set():
+            if engine.testnet_executor is not None:
+                raise TestnetSafetyHalt(
+                    "Worker потерял эксклюзивную DB-блокировку; требуется ручная сверка Demo."
+                )
+            raise RuntimeError("Worker потерял эксклюзивную DB-блокировку.")
     finally:
-        heartbeat_stop.set()
-        heartbeat_thread.join(timeout=2)
-        engine.database.release_worker_lock(worker_id)
+        if owns_lease:
+            worker_lease.release()
         LOGGER.info("Worker остановлен")
 
 
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser(description="Binance Futures paper/testnet worker")
     parser.add_argument("--once", action="store_true", help="выполнить один цикл и завершиться")
     parser.add_argument("--loop", action="store_true", help="работать непрерывно")
@@ -430,13 +598,82 @@ def main() -> None:
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(message)s",
     )
-    config = TradingConfig.from_env()
-    engine = TradingEngine(config)
-    if args.once or not args.loop:
-        print(engine.run_cycle())
-    else:
-        run_forever(engine)
+    config: TradingConfig | None = None
+    database: TradingDatabase | None = None
+    worker_lease: WorkerLease | None = None
+    try:
+        config = TradingConfig.from_env()
+        if UPDATE_GATE_FILE.is_file():
+            LOGGER.error("Worker заблокирован незавершённым Git update")
+            return TESTNET_TRANSIENT_EXIT_CODE
+        if config.testnet_execution_active and SAFETY_HALT_FILE.is_file():
+            LOGGER.critical(
+                "Постоянная Demo safety-блокировка активна; ручной и фоновый запуск запрещены"
+            )
+            return TESTNET_SAFETY_EXIT_CODE
+
+        # Demo reconciliation runs while TradingEngine is constructed, so the
+        # database lease must be owned before both manual and loop startup.
+        database = TradingDatabase(config.database_path)
+        worker_id = os.getenv("TRADING_WORKER_ID") or (
+            f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        )
+        stale_seconds = max(config.cycle_seconds * 3, 180)
+        worker_lease = WorkerLease(database, worker_id, stale_seconds)
+        if not worker_lease.acquire():
+            raise WorkerAlreadyRunning(
+                "Уже запущен другой trading worker. Второй экземпляр остановлен."
+            )
+
+        engine = TradingEngine(config, database=database)
+        if worker_lease.lost.is_set():
+            if config.testnet_execution_active:
+                raise TestnetSafetyHalt(
+                    "DB-блокировка потеряна во время предпроверки Demo."
+                )
+            raise RuntimeError("DB-блокировка потеряна во время предпроверки.")
+        if args.once or not args.loop:
+            print(engine.run_cycle(stop_requested=worker_lease.lost.is_set))
+            if worker_lease.lost.is_set():
+                if config.testnet_execution_active:
+                    raise TestnetSafetyHalt(
+                        "DB-блокировка потеряна во время торгового цикла Demo."
+                    )
+                raise RuntimeError("DB-блокировка потеряна во время торгового цикла.")
+        else:
+            run_forever(engine, worker_lease=worker_lease)
+    except WorkerAlreadyRunning as exc:
+        LOGGER.error("%s", exc)
+        return TESTNET_TRANSIENT_EXIT_CODE
+    except TestnetTransientError:
+        LOGGER.warning("Временная ошибка Demo API; автоматический повтор разрешён")
+        return TESTNET_TRANSIENT_EXIT_CODE
+    except TestnetSafetyHalt as exc:
+        _persist_safety_halt(str(exc))
+        LOGGER.exception("Demo worker аварийно остановлен без автоматического повтора")
+        return TESTNET_SAFETY_EXIT_CODE
+    except FuturesAPIError as exc:
+        if config is not None and config.testnet_execution_active:
+            if exc.retryable:
+                LOGGER.warning("Binance Demo временно недоступен; повтор будет позже: %s", exc)
+                return TESTNET_TRANSIENT_EXIT_CODE
+            _persist_safety_halt(str(exc))
+            LOGGER.exception("Предпроверка Demo не пройдена; требуется ручная проверка")
+            return TESTNET_SAFETY_EXIT_CODE
+        raise
+    except Exception:
+        if config is not None and config.testnet_execution_active:
+            _persist_safety_halt("Необработанная ошибка предпроверки Demo")
+            LOGGER.exception("Предпроверка Demo не пройдена; автоматический повтор остановлен")
+            return TESTNET_SAFETY_EXIT_CODE
+        raise
+    finally:
+        if database is not None:
+            if worker_lease is not None:
+                worker_lease.release()
+            database.close()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

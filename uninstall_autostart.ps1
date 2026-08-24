@@ -1,9 +1,12 @@
 $ErrorActionPreference = "Stop"
 $startup = [Environment]::GetFolderPath("Startup")
 $shortcutPath = Join-Path $startup "Binance Futures Monitor.lnk"
-if (Test-Path -LiteralPath $shortcutPath -PathType Leaf) {
-    Remove-Item -LiteralPath $shortcutPath -Force
-    Write-Output "Autostart shortcut removed: $shortcutPath"
-} else {
-    Write-Output "Autostart is already not installed."
+@(
+    $shortcutPath,
+    (Join-Path $startup "Binance Futures Auto Update.lnk")
+) | ForEach-Object {
+    if (Test-Path -LiteralPath $_ -PathType Leaf) {
+        Remove-Item -LiteralPath $_ -Force
+        Write-Output "Autostart shortcut removed: $_"
+    }
 }

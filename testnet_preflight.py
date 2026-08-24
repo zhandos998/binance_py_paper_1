@@ -21,22 +21,28 @@ def main() -> None:
     )
     offset = client.sync_time()
     account = client.account_info()
-    if not bool(account.get("canTrade")):
-        raise FuturesAPIError("Demo API key не имеет разрешения Futures trade.")
     if client.position_mode():
         raise FuturesAPIError("Нужен One-way Mode; сейчас включён Hedge Mode.")
     if client.multi_assets_mode():
         raise FuturesAPIError("Нужен Single-Asset Mode; сейчас включён Multi-Assets Mode.")
+    client.verify_trade_permission()
     balance = client.usdt_balance()
     open_positions = sum(
         abs(float(row.get("positionAmt", 0))) > 0 for row in client.positions()
     )
+    open_orders = len(client.open_orders())
+    open_algo_orders = len(client.open_algo_orders())
     print("Demo preflight: OK")
     print(f"USDT wallet balance: {float(balance.get('balance', 0)):.2f}")
     print(f"USDT available: {float(balance.get('availableBalance', 0)):.2f}")
     print(f"Open positions: {open_positions}")
+    print(f"Open standard orders: {open_orders}")
+    print(f"Open protective Algo orders: {open_algo_orders}")
     print(f"Clock offset: {offset} ms")
-    print("No orders were sent.")
+    if not bool(account.get("canTrade")):
+        print("Note: Demo account reported canTrade=false, but /order/test passed.")
+    print("Trade permission: OK via /fapi/v1/order/test")
+    print("No order was submitted to the matching engine.")
 
 
 if __name__ == "__main__":

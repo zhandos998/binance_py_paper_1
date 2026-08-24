@@ -13,8 +13,9 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-.venv\Scripts\python.exe background_control.py start
-set "code=%errorlevel%"
-if not "%code%"=="0" echo Автозапуск установлен, но фоновая программа сейчас не запустилась. Проверьте logs\background.log.
+echo Сначала updater проверит Git, затем сам запустит worker и дашборд.
+echo Первая полная проверка с установкой зависимостей может занять несколько минут.
+echo Дождитесь HEALTHY в status_update.cmd, затем проверьте status_background.cmd.
+set "code=0"
 pause
 exit /b %code%

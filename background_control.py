@@ -18,8 +18,10 @@ from background_launcher import (
     DASHBOARD_URL,
     LOG_FILE,
     PROJECT_ROOT,
+    SAFETY_HALT_FILE,
     STATUS_FILE,
     STOP_REQUEST_FILE,
+    UPDATE_GATE_FILE,
     WORKER_STOP_FILE,
     pid_is_alive,
     read_json,
@@ -61,6 +63,33 @@ def _runtime() -> tuple[dict | None, bool]:
     return status, fresh and pid_is_alive(process_id)
 
 
+def _worker_lock_active() -> bool:
+    """Treat a fresh DB heartbeat as an active worker, even if its parent died."""
+
+    try:
+        config = TradingConfig.from_env()
+        if not config.database_path.is_file():
+            return False
+        database = TradingDatabase(config.database_path, read_only=True)
+        try:
+            lock = database.frame(
+                "SELECT heartbeat_at FROM worker_locks "
+                "WHERE lock_name='trading_worker'"
+            )
+        finally:
+            database.close()
+        if lock.empty:
+            return False
+        heartbeat = datetime.fromisoformat(str(lock.iloc[0]["heartbeat_at"]))
+        if heartbeat.tzinfo is None:
+            heartbeat = heartbeat.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - heartbeat).total_seconds()
+        return -300.0 <= age <= max(config.cycle_seconds * 3, 180)
+    except Exception:
+        # An unreadable lock cannot prove that mutation/copying is safe.
+        return True
+
+
 def _write_stop_request(run_id: str) -> None:
     STOP_REQUEST_FILE.parent.mkdir(parents=True, exist_ok=True)
     temporary = STOP_REQUEST_FILE.with_name(
@@ -88,6 +117,9 @@ def start_background() -> int:
     if _dashboard_online():
         print("Уже работает обычный start_trading.cmd.")
         print("Сначала нажмите Ctrl+C в его окне, затем повторите start_background.cmd.")
+        return 1
+    if _worker_lock_active():
+        print("Обнаружен другой worker с активным heartbeat. Второй запуск запрещён.")
         return 1
 
     venv_pythonw = PROJECT_ROOT / ".venv" / "Scripts" / "pythonw.exe"
@@ -144,6 +176,15 @@ def start_background() -> int:
 def stop_background() -> int:
     status, running = _runtime()
     if not running or not status:
+        orphan_dashboard = _dashboard_online()
+        orphan_worker = _worker_lock_active()
+        if orphan_dashboard or orphan_worker:
+            print(
+                "Supervisor не найден, но остался отдельный dashboard/worker. "
+                "Безопасная адресная остановка невозможна."
+            )
+            print("Закройте окно start_trading.cmd через Ctrl+C и повторите проверку.")
+            return 1
         print("Фоновая программа уже остановлена.")
         return 0
     run_id = str(status.get("run_id", ""))
@@ -155,7 +196,11 @@ def stop_background() -> int:
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
         _, still_running = _runtime()
-        if not still_running:
+        if (
+            not still_running
+            and not _dashboard_online()
+            and not _worker_lock_active()
+        ):
             print("Фоновая программа остановлена.")
             return 0
         time.sleep(1)
@@ -208,7 +253,10 @@ def show_status() -> int:
         children = status.get("children", {})
         for name in ("worker", "dashboard"):
             child = children.get(name, {})
-            state = "работает" if child.get("running") else "не работает"
+            if child.get("halted"):
+                state = "ОСТАНОВЛЕН ЗАЩИТОЙ"
+            else:
+                state = "работает" if child.get("running") else "не работает"
             print(
                 f"{name}: {state}; PID={child.get('pid')}; "
                 f"перезапусков={child.get('restarts', 0)}"
@@ -217,6 +265,10 @@ def show_status() -> int:
         print("Supervisor: ОСТАНОВЛЕН (файл состояния остался от прошлого запуска)")
     else:
         print("Supervisor: ОСТАНОВЛЕН")
+    if SAFETY_HALT_FILE.is_file():
+        print("Защита Demo: РУЧНАЯ ПРОВЕРКА ОБЯЗАТЕЛЬНА; автозапуск worker заблокирован")
+    if UPDATE_GATE_FILE.is_file():
+        print("Git update: УСТАНОВКА НЕ ЗАВЕРШЕНА; worker заблокирован обновлятором")
     print(f"Dashboard: {'ONLINE' if _dashboard_online() else 'OFFLINE'} — {DASHBOARD_URL}")
     for line in _database_status():
         print(line)
@@ -233,10 +285,25 @@ def open_dashboard() -> int:
     return 0
 
 
+def acknowledge_safety_halt() -> int:
+    _, running = _runtime()
+    if running or _dashboard_online() or _worker_lock_active():
+        print("Сначала выполните stop_background.cmd и вручную сверьте Demo-позиции/ордера.")
+        return 1
+    if not SAFETY_HALT_FILE.is_file():
+        print("Активной safety-блокировки нет.")
+        return 0
+    SAFETY_HALT_FILE.unlink()
+    print("Safety-блокировка снята. Теперь можно выполнить start_background.cmd.")
+    return 0
+
+
 def main() -> int:
     _console_utf8()
     parser = argparse.ArgumentParser(description="Background trading controls")
-    parser.add_argument("command", choices={"start", "stop", "status", "open"})
+    parser.add_argument(
+        "command", choices={"start", "stop", "status", "open", "acknowledge-safety"}
+    )
     args = parser.parse_args()
     if args.command == "start":
         return start_background()
@@ -244,6 +311,8 @@ def main() -> int:
         return stop_background()
     if args.command == "open":
         return open_dashboard()
+    if args.command == "acknowledge-safety":
+        return acknowledge_safety_halt()
     return show_status()
 
 

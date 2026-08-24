@@ -7,4 +7,6 @@ if not exist ".venv\Scripts\python.exe" (
     exit /b 1
 )
 .venv\Scripts\python.exe testnet_preflight.py
+set "code=%errorlevel%"
 pause
+exit /b %code%

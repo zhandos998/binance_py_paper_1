@@ -14,7 +14,7 @@ python -m venv .venv
 if errorlevel 1 goto failed
 
 :install
-.venv\Scripts\python.exe -m pip install --disable-pip-version-check --progress-bar off -r requirements.txt
+.venv\Scripts\python.exe -m pip install --disable-pip-version-check --progress-bar off -r requirements-lock.txt
 if errorlevel 1 goto failed
 echo.
 echo Setup complete. Run start_trading.cmd

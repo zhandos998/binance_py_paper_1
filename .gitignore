@@ -9,10 +9,9 @@ venv/
 .streamlit/secrets.toml
 *.log
 logs/
-data/background*.json
-data/background*.stop
-data/background.lock
-data/*.tmp
-data/*.db
-data/*.db-wal
-data/*.db-shm
+data/*
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3

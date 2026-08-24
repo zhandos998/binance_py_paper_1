@@ -122,6 +122,96 @@ def test_signed_request_uses_exact_hmac_and_encoded_values(monkeypatch) -> None:
     assert session.kwargs["headers"]["X-MBX-APIKEY"] == "key"
 
 
+def test_timestamp_error_resyncs_and_retries_signed_request_once() -> None:
+    class Session:
+        def __init__(self) -> None:
+            self.signed_calls = 0
+            self.time_calls = 0
+
+        def request(self, method: str, url: str, **kwargs: Any) -> FakeResponse:
+            del method, kwargs
+            if url.endswith("/fapi/v1/time"):
+                self.time_calls += 1
+                return FakeResponse({"serverTime": int(module.time.time() * 1_000)})
+            self.signed_calls += 1
+            if self.signed_calls == 1:
+                return FakeResponse(
+                    {"code": -1021, "msg": "Timestamp outside recvWindow"},
+                    status_code=400,
+                )
+            return FakeResponse({"ok": True})
+
+    session = Session()
+    client = FuturesClient(
+        base_url=TESTNET_FUTURES_URL,
+        api_key="key",
+        api_secret="secret",
+        session=session,
+    )
+    client._time_synced = True
+
+    result = client._request("GET", "/signed", signed=True)
+
+    assert result == {"ok": True}
+    assert session.time_calls == 1
+    assert session.signed_calls == 2
+
+
+def test_repeated_timestamp_error_is_retryable_for_read_only_request() -> None:
+    class Session:
+        def __init__(self) -> None:
+            self.signed_calls = 0
+
+        def request(self, method: str, url: str, **kwargs: Any) -> FakeResponse:
+            del method, kwargs
+            if url.endswith("/fapi/v1/time"):
+                return FakeResponse({"serverTime": int(module.time.time() * 1_000)})
+            self.signed_calls += 1
+            return FakeResponse(
+                {"code": -1021, "msg": "Timestamp outside recvWindow"},
+                status_code=400,
+            )
+
+    session = Session()
+    client = FuturesClient(
+        base_url=TESTNET_FUTURES_URL,
+        api_key="key",
+        api_secret="secret",
+        session=session,
+    )
+    client._time_synced = True
+
+    with pytest.raises(FuturesAPIError) as captured:
+        client._request("GET", "/signed", signed=True)
+
+    assert captured.value.retryable
+    assert session.signed_calls == 2
+
+
+def test_order_test_retries_transient_timeout_without_real_order(monkeypatch) -> None:
+    class Client(FuturesClient):
+        def __init__(self) -> None:
+            super().__init__(
+                base_url=TESTNET_FUTURES_URL,
+                api_key="key",
+                api_secret="secret",
+                session=object(),
+            )
+            self.calls = 0
+
+        def _request(self, *args, **kwargs):
+            self.calls += 1
+            if self.calls < 3:
+                raise FuturesAPIError("temporary timeout", retryable=True)
+            return {}
+
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: None)
+    client = Client()
+
+    assert client.test_market_order("BTCUSDT", "BUY", Decimal("0.001")) == {}
+    assert client.calls == 3
+
+
 def test_order_guards_block_everything_except_explicit_demo() -> None:
     with pytest.raises(ValueError):
         FuturesClient(base_url=PRODUCTION_FUTURES_URL, allow_testnet_orders=True)
@@ -139,6 +229,41 @@ def test_order_guards_block_everything_except_explicit_demo() -> None:
     )
     with pytest.raises(FuturesAPIError):
         client.new_market_order("BTCUSDT", "BUY", Decimal("0.01"), "test-order")
+
+
+def test_trade_permission_uses_exchange_filters_and_test_endpoint() -> None:
+    class PermissionClient(FuturesClient):
+        def __init__(self) -> None:
+            super().__init__(
+                base_url=TESTNET_FUTURES_URL,
+                api_key="key",
+                api_secret="secret",
+                session=object(),
+            )
+            self.tested: tuple[str, str, Decimal] | None = None
+
+        def symbol_rules(self, symbol, *, refresh=False):
+            return SymbolRules(
+                symbol=symbol,
+                tick_size=Decimal("0.1"),
+                step_size=Decimal("0.001"),
+                min_quantity=Decimal("0.001"),
+                max_quantity=Decimal("100"),
+                min_notional=Decimal("5"),
+            )
+
+        def ticker_24h(self):
+            return [{"symbol": "BTCUSDT", "lastPrice": "100"}]
+
+        def test_market_order(self, symbol, side, quantity, *, reduce_only=False):
+            self.tested = (symbol, side, quantity)
+            return {}
+
+    client = PermissionClient()
+
+    client.verify_trade_permission()
+
+    assert client.tested == ("BTCUSDT", "BUY", Decimal("0.2"))
 
 
 def test_unknown_503_is_reconciled_without_second_post() -> None:

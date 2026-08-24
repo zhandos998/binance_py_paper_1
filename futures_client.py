@@ -28,11 +28,13 @@ class FuturesAPIError(RuntimeError):
         status_code: int | None = None,
         code: int | None = None,
         execution_unknown: bool = False,
+        retryable: bool = False,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.execution_unknown = execution_unknown
+        self.retryable = retryable
 
 
 @dataclass(frozen=True)
@@ -93,6 +95,7 @@ class FuturesClient:
         self.session = session or self._build_session()
         self._time_offset_ms = 0
         self._time_synced = False
+        self._time_synced_at = 0.0
         self._rules_cache: dict[str, SymbolRules] = {}
 
         if allow_testnet_orders and self.base_url != TESTNET_FUTURES_URL:
@@ -125,6 +128,7 @@ class FuturesClient:
         *,
         signed: bool = False,
         order_operation: bool = False,
+        _timestamp_retry: bool = True,
     ) -> Any:
         method = method.upper()
         payload = {key: self._encode_value(value) for key, value in (params or {}).items() if value is not None}
@@ -133,7 +137,10 @@ class FuturesClient:
         if signed:
             if not self.api_key or not self.api_secret:
                 raise FuturesAPIError("Для signed-запроса нужны Demo/Testnet API key и secret.")
-            if not self._time_synced:
+            if not self._time_synced or (
+                self._time_synced_at > 0
+                and time.monotonic() - self._time_synced_at >= 300
+            ):
                 self.sync_time()
             payload.setdefault("recvWindow", 5_000)
             payload["timestamp"] = int(time.time() * 1_000) + self._time_offset_ms
@@ -163,6 +170,7 @@ class FuturesClient:
             raise FuturesAPIError(
                 f"Не удалось подключиться к Binance Futures: {exc}",
                 execution_unknown=order_operation,
+                retryable=not order_operation,
             ) from exc
 
         try:
@@ -170,8 +178,27 @@ class FuturesClient:
         except ValueError:
             body = None
 
+        body_code = body.get("code") if isinstance(body, dict) else None
+        try:
+            numeric_code = int(body_code) if body_code is not None else None
+        except (TypeError, ValueError):
+            numeric_code = None
+        if signed and numeric_code == -1021 and _timestamp_retry:
+            # Binance rejects an invalid timestamp before forwarding the request
+            # to the matching engine, so one freshly signed retry is unambiguous.
+            self._time_synced = False
+            self.sync_time()
+            return self._request(
+                method,
+                path,
+                params,
+                signed=signed,
+                order_operation=order_operation,
+                _timestamp_retry=False,
+            )
+
         if response.status_code >= 400:
-            code = body.get("code") if isinstance(body, dict) else None
+            code = body_code
             message = body.get("msg") if isinstance(body, dict) else response.text[:300]
             unknown = bool(
                 order_operation
@@ -183,6 +210,13 @@ class FuturesClient:
                 status_code=response.status_code,
                 code=int(code) if code is not None else None,
                 execution_unknown=unknown,
+                retryable=(
+                    not order_operation
+                    and (
+                        numeric_code == -1021
+                        or response.status_code in {429, 500, 502, 503, 504}
+                    )
+                ),
             )
         if isinstance(body, dict) and int(body.get("code", 0)) < 0:
             raise FuturesAPIError(
@@ -210,6 +244,7 @@ class FuturesClient:
         after = int(time.time() * 1_000)
         self._time_offset_ms = server - ((before + after) // 2)
         self._time_synced = True
+        self._time_synced_at = time.monotonic()
         return self._time_offset_ms
 
     def exchange_info(self) -> dict[str, Any]:
@@ -337,6 +372,24 @@ class FuturesClient:
             raise FuturesAPIError("Некорректный ответ positionRisk.")
         return payload
 
+    def open_orders(self, symbol: str | None = None) -> list[dict[str, Any]]:
+        """Return currently open standard Futures orders."""
+
+        params = {"symbol": symbol.upper()} if symbol else None
+        payload = self._request("GET", "/fapi/v1/openOrders", params, signed=True)
+        if not isinstance(payload, list):
+            raise FuturesAPIError("Некорректный ответ openOrders.")
+        return payload
+
+    def open_algo_orders(self, symbol: str | None = None) -> list[dict[str, Any]]:
+        """Return currently open conditional Algo orders."""
+
+        params = {"symbol": symbol.upper()} if symbol else None
+        payload = self._request("GET", "/fapi/v1/openAlgoOrders", params, signed=True)
+        if not isinstance(payload, list):
+            raise FuturesAPIError("Некорректный ответ openAlgoOrders.")
+        return payload
+
     def position_mode(self) -> bool:
         """Return True when Hedge Mode is enabled."""
 
@@ -441,20 +494,56 @@ class FuturesClient:
         reduce_only: bool = False,
     ) -> dict[str, Any]:
         self._require_demo_credentials()
-        payload = self._request(
-            "POST",
-            "/fapi/v1/order/test",
-            {
-                "symbol": symbol.upper(),
-                "side": side.upper(),
-                "type": "MARKET",
-                "quantity": quantity,
-                "reduceOnly": reduce_only,
-            },
-            signed=True,
-            order_operation=True,
+        last_error: FuturesAPIError | None = None
+        for delay in (0.0, 0.5, 1.5):
+            if delay:
+                time.sleep(delay)
+            try:
+                payload = self._request(
+                    "POST",
+                    "/fapi/v1/order/test",
+                    {
+                        "symbol": symbol.upper(),
+                        "side": side.upper(),
+                        "type": "MARKET",
+                        "quantity": quantity,
+                        "reduceOnly": reduce_only,
+                    },
+                    signed=True,
+                    # The official test endpoint never reaches the matching engine.
+                    order_operation=False,
+                )
+                return payload if isinstance(payload, dict) else {}
+            except FuturesAPIError as exc:
+                last_error = exc
+                if not exc.retryable:
+                    raise
+        assert last_error is not None
+        raise last_error
+
+    def verify_trade_permission(self, symbol: str = "BTCUSDT") -> dict[str, Any]:
+        """Validate Demo TRADE permission without submitting an order."""
+
+        symbol = symbol.upper()
+        rules = self.symbol_rules(symbol)
+        ticker = next(
+            (row for row in self.ticker_24h() if row.get("symbol") == symbol),
+            None,
         )
-        return payload if isinstance(payload, dict) else {}
+        if ticker is None:
+            raise FuturesAPIError(f"Нет ticker для проверки разрешения {symbol}.")
+        reference_price = Decimal(str(ticker.get("lastPrice", "0")))
+        if reference_price <= 0:
+            raise FuturesAPIError(f"Некорректная цена {symbol} для проверки разрешения.")
+
+        target_notional = max(rules.min_notional * Decimal("2"), Decimal("20"))
+        raw_quantity = max(target_notional / reference_price, rules.min_quantity)
+        quantity = rules.floor_quantity(raw_quantity, reference_price)
+        if quantity <= 0:
+            raise FuturesAPIError(
+                f"Не удалось подобрать тестовое количество {symbol} по биржевым фильтрам."
+            )
+        return self.test_market_order(symbol, "BUY", quantity)
 
     def change_leverage(self, symbol: str, leverage: int) -> dict[str, Any]:
         self._require_order_access()

@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-import ctypes
 from datetime import datetime, timedelta, timezone
 import json
-import os
 from pathlib import Path
-import re
 import sqlite3
 from threading import RLock
 from typing import Any, Iterable, Iterator
@@ -925,6 +922,26 @@ class TradingDatabase:
             "SELECT * FROM testnet_orders WHERE status='PENDING' ORDER BY local_order_id"
         )
 
+    def latest_testnet_order(
+        self,
+        strategy_id: str,
+        symbol: str,
+        *,
+        action: str | None = None,
+    ) -> dict[str, Any] | None:
+        conditions = ["strategy_id=?", "symbol=?"]
+        params: list[Any] = [strategy_id, symbol.upper()]
+        if action:
+            conditions.append("action=?")
+            params.append(action.upper())
+        rows = self._rows(
+            "SELECT * FROM testnet_orders WHERE "
+            + " AND ".join(conditions)
+            + " ORDER BY local_order_id DESC LIMIT 1",
+            tuple(params),
+        )
+        return rows[0] if rows else None
+
     def update_testnet_order_response(
         self,
         client_order_id: str,
@@ -1043,10 +1060,8 @@ class TradingDatabase:
             ).fetchone()
             if row is not None:
                 heartbeat = datetime.fromisoformat(row["heartbeat_at"])
-                owner_alive = _worker_owner_alive(str(row["worker_id"]))
                 if (
                     row["worker_id"] != worker_id
-                    and owner_alive
                     and now - heartbeat < timedelta(seconds=stale_seconds)
                 ):
                     return False
@@ -1097,43 +1112,3 @@ class TradingDatabase:
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def _worker_owner_alive(worker_id: str) -> bool:
-    """Best-effort local PID check; unknown identifiers fail closed."""
-
-    match = re.search(r"(?:^launcher-|.*-)(\d+)-[0-9a-fA-F]{8}$", worker_id)
-    if match is None:
-        return True
-    process_id = int(match.group(1))
-    if process_id == os.getpid():
-        return True
-    if os.name != "nt":
-        try:
-            os.kill(process_id, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        return True
-
-    process_query_limited_information = 0x1000
-    still_active = 259
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
-    kernel32.OpenProcess.restype = ctypes.c_void_p
-    kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
-    kernel32.GetExitCodeProcess.restype = ctypes.c_int
-    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-    kernel32.CloseHandle.restype = ctypes.c_int
-    handle = kernel32.OpenProcess(process_query_limited_information, False, process_id)
-    if not handle:
-        # Access denied means the process may exist; other failures normally mean no process.
-        return ctypes.get_last_error() == 5
-    try:
-        exit_code = ctypes.c_ulong()
-        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-            return True
-        return exit_code.value == still_active
-    finally:
-        kernel32.CloseHandle(handle)

@@ -41,8 +41,6 @@ class TestnetExecutor:
             }
         self.client.sync_time()
         account = self.client.account_info()
-        if not bool(account.get("canTrade")):
-            raise FuturesAPIError("Demo/Testnet API key не имеет разрешения Futures trade.")
         if self.client.position_mode():
             raise FuturesAPIError(
                 "Demo/Testnet аккаунт находится в Hedge Mode. Переключите его в One-way вручную; "
@@ -53,11 +51,19 @@ class TestnetExecutor:
                 "Demo/Testnet аккаунт находится в Multi-Assets Mode. "
                 "Для этого проекта нужен Single-Asset Mode."
             )
+        self.client.verify_trade_permission()
+        if not bool(account.get("canTrade")):
+            self.database.event(
+                "WARNING",
+                "DEMO_ACCOUNT_FLAG",
+                "Binance Demo вернул canTrade=false, но /order/test подтвердил TRADE-разрешение.",
+            )
         balance = self.client.usdt_balance()
         self._reconcile_pending_market_orders()
         self._reconcile_algo_orders()
         self._reconcile_triggered_demo_closures()
         self._assert_position_alignment()
+        self._assert_exchange_order_alignment()
         self._preflight_complete = True
         return {
             "asset": balance.get("asset"),
@@ -196,6 +202,7 @@ class TestnetExecutor:
         self._reconcile_algo_orders()
         self._reconcile_triggered_demo_closures()
         self._assert_position_alignment()
+        self._assert_exchange_order_alignment()
         values = {
             "wallet_balance": float(account.get("totalWalletBalance", 0)),
             "unrealized_pnl": float(account.get("totalUnrealizedProfit", 0)),
@@ -223,11 +230,13 @@ class TestnetExecutor:
             )
 
     def _reconcile_algo_orders(self) -> None:
+        unresolved: list[str] = []
         for row in self.database.testnet_algo_orders(active_only=True):
             client_algo_id = str(row["client_algo_id"])
             try:
                 response = self.client.query_algo_order(client_algo_id)
             except FuturesAPIError as exc:
+                unresolved.append(client_algo_id)
                 self.database.event(
                     "ERROR",
                     "TESTNET_ALGO_RECONCILE",
@@ -245,6 +254,13 @@ class TestnetExecutor:
                 side=str(row["side"]),
                 trigger_price=str(row["trigger_price"]),
                 response=response,
+            )
+
+        if unresolved:
+            joined = ", ".join(unresolved[:5])
+            raise FuturesAPIError(
+                "Не удалось однозначно сверить protective Demo Algo-ордера: "
+                f"{joined}. Новые ордера заблокированы."
             )
 
         active_symbols = {
@@ -279,9 +295,33 @@ class TestnetExecutor:
                 raise FuturesAPIError(
                     f"Направление Demo-позиции {symbol} не совпадает с paper-ledger."
                 )
+            latest_open = self.database.latest_testnet_order(
+                self.config.execution_strategy,
+                symbol,
+                action="OPEN",
+            )
+            if latest_open is None or str(latest_open["status"]) != "FILLED":
+                raise FuturesAPIError(
+                    f"Для открытой Demo-позиции {symbol} нет подтверждённого FILLED входа."
+                )
+            try:
+                raw = json.loads(str(latest_open["raw_json"]))
+            except (TypeError, ValueError):
+                raw = {}
+            expected_quantity = Decimal(str(raw.get("executedQty") or "0"))
+            if expected_quantity <= 0:
+                expected_quantity = Decimal(str(latest_open["quantity"]))
+            actual_quantity = abs(Decimal(str(demo[symbol]["positionAmt"])))
+            step_size = self.client.symbol_rules(symbol).step_size
+            tolerance = step_size / Decimal("2") if step_size > 0 else Decimal("0")
+            if abs(actual_quantity - expected_quantity) > tolerance:
+                raise FuturesAPIError(
+                    f"Количество Demo-позиции {symbol} не совпадает с последним FILLED входом "
+                    f"(биржа {actual_quantity}, локально {expected_quantity})."
+                )
             active = self.database.testnet_algo_orders(symbol, active_only=True)
             kinds = {str(row["protection_type"]) for row in active}
-            if kinds != {"STOP_MARKET", "TAKE_PROFIT_MARKET"}:
+            if len(active) != 2 or kinds != {"STOP_MARKET", "TAKE_PROFIT_MARKET"}:
                 raise FuturesAPIError(
                     f"У открытой Demo-позиции {symbol} нет полного комплекта биржевых SL/TP. "
                     "Закройте её вручную перед запуском."
@@ -294,6 +334,70 @@ class TestnetExecutor:
             if uncertain:
                 raise FuturesAPIError(
                     f"Не удалось подтвердить protective Algo-ордера {symbol}: {', '.join(uncertain)}."
+                )
+
+    def _assert_exchange_order_alignment(self) -> None:
+        standard_orders = self.client.open_orders()
+        if standard_orders:
+            symbols = sorted({str(row.get("symbol", "?")) for row in standard_orders})
+            raise FuturesAPIError(
+                "На Demo обнаружены открытые обычные ордера, которые эта программа не создаёт: "
+                f"{', '.join(symbols[:10])}. Новые ордера заблокированы."
+            )
+
+        local_rows = self.database.testnet_algo_orders(active_only=True)
+        local_ids = {str(row["client_algo_id"]) for row in local_rows}
+        exchange_rows = self.client.open_algo_orders()
+        exchange_ids = {
+            str(row.get("clientAlgoId", ""))
+            for row in exchange_rows
+            if row.get("clientAlgoId")
+        }
+        if local_ids != exchange_ids:
+            local_only = len(local_ids - exchange_ids)
+            exchange_only = len(exchange_ids - local_ids)
+            raise FuturesAPIError(
+                "Список protective Demo Algo-ордеров не совпадает с локальной базой "
+                f"(только локально: {local_only}, только на бирже: {exchange_only}). "
+                "Новые ордера заблокированы."
+            )
+
+        exchange_by_id = {
+            str(row["clientAlgoId"]): row
+            for row in exchange_rows
+            if row.get("clientAlgoId")
+        }
+        for local in local_rows:
+            client_algo_id = str(local["client_algo_id"])
+            exchange = exchange_by_id[client_algo_id]
+            symbol = str(local["symbol"])
+            expected_type = str(local["protection_type"])
+            expected_side = str(local["side"])
+            actual_type = str(exchange.get("orderType", exchange.get("type", "")))
+            actual_status = str(exchange.get("algoStatus", exchange.get("status", "")))
+            close_position = exchange.get("closePosition")
+            close_all = close_position is True or str(close_position).lower() == "true"
+            if (
+                str(exchange.get("symbol", "")) != symbol
+                or str(exchange.get("side", "")) != expected_side
+                or actual_type != expected_type
+                or actual_status not in {"NEW", "TRIGGERING"}
+                or str(exchange.get("positionSide", "")) != "BOTH"
+                or str(exchange.get("workingType", "")) != "MARK_PRICE"
+                or not close_all
+            ):
+                raise FuturesAPIError(
+                    f"Protective Demo Algo-ордер {symbol}/{expected_type} имеет "
+                    "неожиданные биржевые параметры. Новые ордера заблокированы."
+                )
+            expected_trigger = Decimal(str(local["trigger_price"]))
+            actual_trigger = Decimal(str(exchange.get("triggerPrice", "0")))
+            tick_size = self.client.symbol_rules(symbol).tick_size
+            tolerance = tick_size / Decimal("2") if tick_size > 0 else Decimal("0")
+            if abs(actual_trigger - expected_trigger) > tolerance:
+                raise FuturesAPIError(
+                    f"Trigger price protective Demo Algo-ордера {symbol}/{expected_type} "
+                    "не совпадает с локальной базой."
                 )
 
     def _reconcile_triggered_demo_closures(self) -> None:
